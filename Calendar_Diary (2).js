@@ -1,7 +1,7 @@
 //@name calendar_diary
 //@display-name 달력
 //@api 3.0
-//@version 0.2.1
+//@version 0.2.2
 //@update-url https://raw.githubusercontent.com/hhja37984-AI/DaylifePlayroom/refs/heads/main/Calendar_Diary%20(2).js
 
 /* Manual, chat-scoped diary. No prompt insertion or model requests.
@@ -104,6 +104,9 @@
   let context = null, root = null, rootDoc = null;
   let expanded = false, selected = '', month = '', modal = false, stopped = false;
   let listeners = [], settingsId, timer, lastProbe = 0;
+  let formFrame = null;
+  const panelWidth = 'min(350px,calc(100vw - 18px))';
+  const panelHeight = '60dvh';
   let queue = Promise.resolve();
   const work = action => {
     const job = queue.then(() => stopped ? undefined : action());
@@ -231,7 +234,7 @@
         if (!dayKey || doubleTap) resetTap();
         else { lastTapKey = dayKey; lastTapAt = now; }
         return work(async () => {
-          if (panel !== root) return;
+          if (panel !== root || modal) return;
           const before = signature(context);
           await refresh();
           if (before === signature(context) && active() && panel === root) {
@@ -351,7 +354,7 @@
         weeks.push('<div style="position:relative;display:grid;grid-template-columns:repeat(7,minmax(0,1fr));grid-template-rows:minmax(' + Math.max(70,eventTop+20) + 'px,auto)">' + cells + bars + '</div>');
       }
       html = b('', async () => {expanded = false; await renderSide();}, 'position:fixed;inset:0;width:100vw;height:100dvh;padding:0;background:transparent;z-index:0;', '달력 바깥을 눌러 닫기') +
-        '<section style="position:relative;z-index:1;width:min(350px,calc(100vw - 18px));max-height:74dvh;overflow:auto;overscroll-behavior:contain;background:#fff;border:1px solid #ddd;border-right:0;border-radius:4px 0 0 4px;padding:8px;box-sizing:border-box;color:#333;">' +
+        '<section style="position:relative;z-index:1;width:' + panelWidth + ';height:60vh;height:' + panelHeight + ';overflow:auto;overscroll-behavior:contain;background:#fff;border:1px solid #ddd;border-right:0;border-radius:4px 0 0 4px;padding:8px;box-sizing:border-box;color:#333;">' +
         '<header style="display:flex;align-items:baseline;gap:4px;margin-bottom:10px">' + nav +
         '<span style="flex:1"></span>' +
         b('오늘', async () => {if (month.slice(0,7) === today.slice(0,7)) await selectDate(today); else {selected = today; month = today.slice(0,7)+'-01'; await renderSide();}}) +
@@ -365,10 +368,12 @@
         '</section>';
     }
     await root.setInnerHTML(html); await body.appendChild(root);
+    const panel = await root.querySelector('section');
+    if (panel && modal) await panel.setStyle('visibility', 'hidden');
     await attachSideBindings(root,bindings,listeners);
     if (expanded) await renderSelectedDetails();
   }
-  const css = `*{box-sizing:border-box}body{margin:0;background:transparent;color:#333;font:13px/1.45 sans-serif;padding:0}main{background:#fff;max-width:620px;margin:auto;padding:12px}body.diary-compact main{position:fixed;right:0;top:14%;width:min(350px,calc(100vw - 18px));max-height:74dvh;overflow:auto;overscroll-behavior:contain;border:1px solid #ddd;border-right:0;border-radius:4px 0 0 4px;padding:12px}h1{font-size:18px;margin:0}h2{font-size:15px}header,.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}header h1{flex:1}section{padding:10px;border:1px solid #ddd;margin-top:12px;background:#fff}label{display:block;margin:10px 0 4px}input,textarea,select,button{font:inherit;color:inherit;border:1px solid #ddd;border-radius:4px;padding:6px;background:#fff}input:not([type=checkbox]),textarea{width:100%}textarea{min-height:100px;resize:vertical}button{cursor:pointer;background:#f5f5f5}button:disabled{opacity:.45;cursor:default}input[type=checkbox]{width:16px;height:16px;vertical-align:middle;margin-right:6px}.hint{font-size:11px;color:#777;white-space:pre-wrap;overflow-wrap:anywhere}.danger{color:#a33}#diary-status{white-space:pre-wrap}#diary-status:empty{display:none}`;
+  const css = `*{box-sizing:border-box}html,body{height:100%;overflow:hidden}body{margin:0;background:transparent;color:#333;font:13px/1.45 sans-serif;padding:0}main{background:#fff;width:100%;height:100%;margin:0;padding:12px;overflow:auto;overscroll-behavior:contain;border:1px solid #ddd;border-right:0;border-radius:4px 0 0 4px}h1{font-size:18px;margin:0}h2{font-size:15px}header,.row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}header h1{flex:1}section{padding:10px;border:1px solid #ddd;margin-top:12px;background:#fff}label{display:block;margin:10px 0 4px}input,textarea,select,button{font:inherit;color:inherit;border:1px solid #ddd;border-radius:4px;padding:6px;background:#fff}input:not([type=checkbox]),textarea{width:100%}textarea{min-height:100px;resize:vertical}button{cursor:pointer;background:#f5f5f5}button:disabled{opacity:.45;cursor:default}input[type=checkbox]{width:16px;height:16px;vertical-align:middle;margin-right:6px}.hint{font-size:11px;color:#777;white-space:pre-wrap;overflow-wrap:anywhere}.danger{color:#a33}#diary-status{white-space:pre-wrap}#diary-status:empty{display:none}`;
   function el(tag, text, parent) { const n = document.createElement(tag); if (text) n.textContent = text; if(parent) parent.appendChild(n); return n; }
   function field(parent, label, kind, value = '') {
     const wrap = el('label', label, parent); const n = el(kind === 'textarea' ? 'textarea' : 'input', '', wrap);
@@ -379,16 +384,34 @@
     const n = el('button', label, parent); n.type = 'button'; n.className = className;
     n.addEventListener('click', () => {n.disabled = true; work(callback).finally(() => {n.disabled = false;});}); return n;
   }
-  async function shell(title, compact = false) {
+  async function showPanelForm() {
+    rootDoc ||= await api.getRootDocument();
+    if (!rootDoc) throw new Error('달력을 표시하려면 메인 화면 접근 권한이 필요합니다.');
+    if (!formFrame) {
+      const nonce = document.querySelector('script[nonce]')?.nonce;
+      if (nonce) formFrame = await rootDoc.querySelector('iframe[csp*="nonce-' + nonce + '"]');
+    }
+    if (!formFrame) throw new Error('달력 입력 화면을 찾지 못했어요. 플러그인을 다시 실행해 주세요.');
+    await api.showContainer('fullscreen');
+    try {
+      // Keep the sandbox mounted: moving its iframe would reload the plugin.
+      await formFrame.setStyleAttribute('display:block;position:fixed;right:0;left:auto;top:14%;width:' + panelWidth + ';height:60vh;height:' + panelHeight + ';border:0;background:transparent;z-index:1000;');
+      const panel = root && await root.querySelector('section');
+      if (panel) await panel.setStyle('visibility', 'hidden');
+    } catch (error) {
+      await api.hideContainer();
+      throw error;
+    }
+  }
+  async function shell(title) {
     document.body.replaceChildren();
-    document.body.classList.toggle('diary-compact', compact);
     let style = document.getElementById('calendar-diary-style');
     if (!style) {style = el('style', '', document.head); style.id = 'calendar-diary-style'; style.textContent = css;}
     const main = el('main', '', document.body), header = el('header', '', main);
     el('h1', title, header);
     action(header, '닫기', async () => {modal = false; document.body.replaceChildren(); await api.hideContainer(); await refresh(true);});
     const s = el('p', '', main); s.id = 'diary-status';
-    modal = true; await api.showContainer('fullscreen'); return main;
+    await showPanelForm(); modal = true; return main;
   }
   async function assertCurrent(captured) {
     const latest = await readContext();
@@ -497,7 +520,7 @@
     const viewDate=selected;
     if(id && !old) throw new Error('약속을 찾지 못했어요.');
     const entry=old ? clone(template || old) : {id:uid(),title:'',time:'',body:'',done:false};
-    const main=await shell(old ? '약속 편집' : '새 약속', true);
+    const main=await shell(old ? '약속 편집' : '새 약속');
     el('p', `${ctx.name} · ${ctx.chatName}`, main).className='hint';
     const dates=rangePicker(main,origin,entry.endDate || origin);
     if(old?.repeat) el('p','반복 일정의 원본을 편집해요. 변경 및 완료 상태는 전체 반복 일정에 적용됩니다.',main).className='hint';
@@ -542,7 +565,7 @@
   async function openNote() {
     if(!active()) return;
     const ctx=clone(context), date=selected;
-    const main=await shell('하루 메모', true); el('p',`${ctx.name} · ${date}`,main).className='hint';
+    const main=await shell('하루 메모'); el('p',`${ctx.name} · ${date}`,main).className='hint';
     const note=field(main,'메모','textarea',diary()?.days?.[date]?.note||''); note.maxLength=50000;
     action(main,'저장',async()=>{await assertCurrent(ctx);if(note.value.length>50000)throw new Error('메모는 50,000자까지 저장할 수 있어요.');await update(next=>{const day=ensureDiary(next,ctx).days[date] ||= {entries:[],note:''};day.note=note.value;});modal=false;await api.hideContainer();document.body.replaceChildren();await renderSide();});
   }
