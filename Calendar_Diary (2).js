@@ -1,10 +1,10 @@
 //@name calendar_diary
 //@display-name 달력
 //@api 3.0
-//@version 0.2.5
+//@version 0.2.6
 //@update-url https://raw.githubusercontent.com/hhja37984-AI/DaylifePlayroom/refs/heads/main/Calendar_Diary%20(2).js
 
-/* Manual, chat-scoped diary. No prompt insertion or model requests.
+/* Chat-scoped diary with learned output-date tracking. No prompt insertion or model requests.
  * Only the collapsed handle uses SafeElement; all panel views share one iframe DOM.
  * Settings are opt-in per character; each chat may independently opt out.
  */
@@ -100,6 +100,156 @@
     if (endDate < startDate) throw new Error('종료일은 시작일과 같거나 이후여야 해요.');
     return endDate;
   }
+  // Date tracking stores only learned formats and evidence from the latest AI output.
+  const trackingMonths = ['january','february','march','april','may','june','july','august','september','october','november','december'];
+  const monthToken = '(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan\\.?|Feb\\.?|Mar\\.?|Apr\\.?|Jun\\.?|Jul\\.?|Aug\\.?|Sep(?:t)?\\.?|Oct\\.?|Nov\\.?|Dec\\.?)';
+  const trackingFormats = [
+    {source:'(\\d{1,4})([-./])([0-9]{1,2})\\2([0-9]{1,2})', order:[1,3,4]},
+    {source:'([0-9]{1,2})([-./])([0-9]{1,2})\\2(\\d{1,4})', order:[4,3,1]},
+    {source:'([0-9]{1,2})([-./])([0-9]{1,2})\\2(\\d{1,4})', order:[4,1,3]},
+    {source:'([0-9]{1,2})(?:st|nd|rd|th)?[ \\t]+('+monthToken+')[ \\t,]+(?:[A-Za-z][A-Za-z .-]{0,50}?[ \\t]+)?(\\d{1,4})', order:[3,2,1], named:true},
+    {source:'(\\d{1,4})[ \\t,]+('+monthToken+')[ \\t]+([0-9]{1,2})(?:st|nd|rd|th)?', order:[1,2,3], named:true},
+    {source:'('+monthToken+')[ \\t]+([0-9]{1,2})(?:st|nd|rd|th)?[ \\t,]+(?:[A-Za-z][A-Za-z .-]{0,50}?[ \\t]+)?(\\d{1,4})', order:[3,1,2], named:true},
+    {source:'(\\d{1,4})년[ \\t]*([0-9]{1,2})월[ \\t]*([0-9]{1,2})일', order:[1,2,3]}
+  ];
+  let outputListenerRegistered = false;
+  const processedOutputs = new Map();
+  function outputHash(text) {
+    let hash = 2166136261;
+    for (let i = 0; i < text.length; i++) hash = Math.imul(hash ^ text.charCodeAt(i), 16777619);
+    return (hash >>> 0).toString(36) + ':' + text.length;
+  }
+  function latestAIOutput(chat) {
+    if (!chat || chat.isStreaming || !Array.isArray(chat.message)) return null;
+    const index = chat.message.findLastIndex(message => message.role === 'char' && !message.isComment);
+    if (index < 0) return null;
+    const message = chat.message[index];
+    if (typeof message.data !== 'string' || !message.data.trim()) return null;
+    return {index, id:String(message.chatId || (index + ':' + (message.time || ''))), text:message.data};
+  }
+  function outputStamp(output) { return output ? output.id + ':' + outputHash(output.text) : ''; }
+  function trackedDate(match, format) {
+    const [year, month, day] = format.order.map(index => match[index]);
+    const monthNumber = format.named ? trackingMonths.findIndex(name => name.startsWith(month.toLowerCase().replace(/\.$/, '').slice(0,3))) + 1 : Number(month);
+    const key = dateKey(Number(year), monthNumber, Number(day));
+    return parts(key) ? key : null;
+  }
+  function dateMatches(text, format) {
+    const regex = new RegExp(format.source, 'gi');
+    const matches = [];
+    for (const match of text.matchAll(regex)) {
+      const start = match.index, end = start + match[0].length;
+      if (/[\p{L}\p{N}]/u.test(text[start-1] || '') || /[\p{L}\p{N}]/u.test(text[end] || '')) continue;
+      const date = trackedDate(match, format);
+      if (date) matches.push({start, end, date, separator:format.order.includes(4) ? match[2] : ''});
+    }
+    return matches;
+  }
+  function dateLocation(text, match) {
+    // Preserve field labels and neighboring delimiters, excluding dynamic fields.
+    const boundary = /[|\n\r<>\[\]]/;
+    let left = match.start - 1, right = match.end;
+    while (left >= 0 && !boundary.test(text[left])) left--;
+    while (right < text.length && !boundary.test(text[right])) right++;
+    return {
+      left:left >= 0 ? text[left] : '', right:right < text.length ? text[right] : '',
+      prefix:text.slice(left+1, match.start).trim().replace(/\s+/g,' '),
+      suffix:text.slice(match.end, right).trim().replace(/\s+/g,' ')
+    };
+  }
+  function patternKey(pattern) { return JSON.stringify(pattern); }
+  function readDatePattern(text, pattern) {
+    const format = trackingFormats[pattern.format];
+    if (!format) return null;
+    const values = dateMatches(text, format)
+      .filter(match => match.separator === pattern.separator && patternKey(dateLocation(text, match)) === patternKey(pattern.location))
+      .map(match => match.date);
+    const unique = [...new Set(values)];
+    return unique.length === 1 ? unique[0] : null;
+  }
+  function resetDateTracker(day, baseline) {
+    return {
+      resetId:uid(), seed:day.today, mode:'search',
+      previousPattern:day.tracking?.pattern || day.tracking?.previousPattern || null,
+      pattern:null, candidates:[], baseline:outputStamp(baseline)
+    };
+  }
+  function inspectTrackedOutput(tracker, today, output) {
+    if (outputStamp(output) === tracker.baseline) return null;
+    const next = clone(tracker);
+    if (next.mode === 'track' && next.pattern) {
+      const date = readDatePattern(output.text, next.pattern);
+      return date && date > today ? {tracking:next, today:date} : null;
+    }
+    if (next.previousPattern && readDatePattern(output.text, next.previousPattern) === next.seed) {
+      next.pattern = next.previousPattern;
+      next.mode = 'track'; next.candidates = [];
+      return {tracking:next, today:next.seed};
+    }
+    const known = new Set(next.candidates.map(candidate => patternKey(candidate.pattern)));
+    trackingFormats.forEach((format, index) => {
+      for (const match of dateMatches(output.text, format)) {
+        if (match.date !== next.seed) continue;
+        const location = dateLocation(output.text, match);
+        if (location.prefix.length > 80 || location.suffix.length > 80) continue;
+        const pattern = {format:index, location, separator:match.separator}, key = patternKey(pattern);
+        if (!known.has(key) && next.candidates.length < 24) {
+          next.candidates.push({pattern, observations:[], lastDate:next.seed});
+          known.add(key);
+        }
+      }
+    });
+    for (const candidate of next.candidates) {
+      const date = readDatePattern(output.text, candidate.pattern);
+      if (!date || date < candidate.lastDate || candidate.observations.includes(output.id)) continue;
+      candidate.lastDate = date;
+      if (candidate.observations.length < 3) candidate.observations.push(output.id);
+    }
+    let confirmed = next.candidates.filter(candidate => candidate.observations.length >= 3);
+    const advancing = confirmed.filter(candidate => candidate.lastDate > next.seed);
+    if (advancing.length) confirmed = advancing;
+    if (confirmed.length === 1) {
+      next.pattern = confirmed[0].pattern; next.mode = 'track'; next.candidates = [];
+      return {tracking:next, today:confirmed[0].lastDate};
+    }
+    return JSON.stringify(next) !== JSON.stringify(tracker) ? {tracking:next, today} : null;
+  }
+  async function consumeDateOutput(ctx, output, resetId) {
+    if (!output || !active(ctx)) return;
+    const day = diary(ctx), tracker = day?.tracking;
+    if (!tracker || tracker.resetId !== resetId) return;
+    const cacheKey = ctx.botId + ':' + ctx.chatId;
+    const stamp = resetId + ':' + outputStamp(output);
+    if (processedOutputs.get(cacheKey) === stamp) return;
+    const result = inspectTrackedOutput(tracker, day.today, output);
+    if (!result) { processedOutputs.set(cacheKey, stamp); return; }
+    await update(next => Object.assign(ensureDiary(next, ctx), result));
+    processedOutputs.set(cacheKey, stamp);
+    if (signature(ctx) !== signature(context) || day.today === result.today || modal) return;
+    // Follow the in-world date only while the calendar is already on that date.
+    if (selected === day.today) { selected = result.today; month = selected.slice(0,7)+'-01'; }
+    await renderSide();
+  }
+  function onDateOutput(event) {
+    if (stopped) return;
+    const ctx = {botId:event.char?.chaId, chatId:event.chat?.id,
+      characterIndex:event.characterIndex, chatIndex:event.chatIndex};
+    const resetId = diary(ctx)?.tracking?.resetId;
+    if (!resetId || !active(ctx)) return;
+    const output = latestAIOutput(event.chat);
+    if (!output || event.messageIndex !== output.index) return;
+    // Do not hold up RisuAI's output listeners while storage or rendering runs.
+    void work(() => consumeDateOutput(ctx, output, resetId));
+  }
+  async function pollDateOutput() {
+    if (outputListenerRegistered || stopped || !active() || !diary()?.tracking) return;
+    const ctx = clone(context), resetId = diary(ctx).tracking.resetId;
+    const chat = await api.getChatFromIndex(ctx.characterIndex, ctx.chatIndex);
+    if (stopped || chat?.id !== ctx.chatId) return;
+    const output = latestAIOutput(chat);
+    if (output) await work(() => consumeDateOutput(ctx, output, resetId));
+  }
+
   let state = {version: 1, bots: {}};
   let context = null, root = null, rootDoc = null;
   let expanded = false, selected = '', month = '', modal = false, stopped = false;
@@ -548,7 +698,17 @@
       await assertCurrent(ctx);
       if (!parts(today.value)) throw new Error('날짜를 YYYY-MM-DD 형식으로 입력해 주세요.');
       const stable = cb.checked ? await withStableChat(ctx) : ctx;
-      await update(next => {const b = ensureBot(next, stable); b.enabled=cb.checked; if(stable.chatId) {const d=ensureDiary(next, stable); d.enabled=ch.checked; d.today=today.value;}});
+      // Baseline only the latest AI output, so old messages cannot seed a new search.
+      const chatSnapshot = stable.chatId ? await api.getChatFromIndex(stable.characterIndex, stable.chatIndex) : null;
+      if (stable.chatId && chatSnapshot?.id !== stable.chatId) throw new Error('채팅을 찾지 못했어요. 다시 열어 주세요.');
+      const baseline = latestAIOutput(chatSnapshot);
+      await update(next => {
+        const b = ensureBot(next, stable); b.enabled = cb.checked;
+        if (stable.chatId) {
+          const d = ensureDiary(next, stable); d.enabled = ch.checked; d.today = today.value;
+          d.tracking = resetDateTracker(d, baseline);
+        }
+      });
       context=stable; selected=today.value; month=selected.slice(0,7)+'-01';
       await renderSide(); status('저장했어요.');
       // Keep this form's identity valid when an old chat received its first ID.
@@ -708,9 +868,17 @@
     const registration=await api.registerSetting('달력',()=>work(()=>openSettings(true)),'📓','html','calendar-diary-settings');
     settingsId=registration?.id;
     try { await refresh(true); } catch (error) { console.error('[Calendar Diary] Initial panel render',error); }
+    try {
+      await api.addRisuChatListener('output', onDateOutput);
+      outputListenerRegistered = true;
+    } catch (error) {
+      // Older hosts lack committed-output listeners. The background probe then
+      // reads a single chat snapshot and examines only its latest AI message.
+      console.info('[Calendar Diary] Using background output detection', error);
+    }
     let polling=false;
-    timer=setInterval(()=>{if(polling||stopped)return;polling=true;probe().catch(error=>console.error('[Calendar Diary] Context probe',error)).finally(()=>{polling=false;});},1500);
-    await api.onUnload(async()=>{stopped=true;clearInterval(timer);await queue;await clearSide();await api.hideContainer();panelMain?.remove();if(settingsId)await api.unregisterUIPart(settingsId);});
+    timer=setInterval(()=>{if(polling||stopped)return;polling=true;probe().then(pollDateOutput).catch(error=>console.error('[Calendar Diary] Context probe',error)).finally(()=>{polling=false;});},1500);
+    await api.onUnload(async()=>{stopped=true;clearInterval(timer);if(outputListenerRegistered)await api.removeRisuChatListener('output',onDateOutput);processedOutputs.clear();await queue;await clearSide();await api.hideContainer();panelMain?.remove();if(settingsId)await api.unregisterUIPart(settingsId);});
   } catch(error) {
     console.error('[Calendar Diary]',error);
     const main=await shell('달력 초기화 오류');el('p',error.message||String(error),main);
