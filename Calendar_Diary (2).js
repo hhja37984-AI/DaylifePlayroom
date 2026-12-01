@@ -1,7 +1,7 @@
 //@name calendar_diary
 //@display-name 달력
 //@api 3.0
-//@version 0.2.3
+//@version 0.2.4
 //@update-url https://raw.githubusercontent.com/hhja37984-AI/DaylifePlayroom/refs/heads/main/Calendar_Diary%20(2).js
 
 /* Manual, chat-scoped diary. No prompt insertion or model requests.
@@ -104,7 +104,7 @@
   let context = null, root = null, rootDoc = null;
   let expanded = false, selected = '', month = '', modal = false, stopped = false;
   let listeners = [], settingsId, timer, lastProbe = 0;
-  let panelFrame = null;
+  let panelFrame = null, panelVisible = false;
   let panelMain = null;
   let outsideLayer = null, outsideListener = null;
   const panelWidth = 'min(350px,calc(100vw - 18px))';
@@ -147,8 +147,8 @@
     return {botId: character.chaId, chatId: chat.id || '', name: character.name || '이름 없는 캐릭터', chatName: chat.name || '채팅', characterIndex, chatIndex};
   }
   const signature = ctx => ctx ? JSON.stringify([ctx.botId, ctx.chatId, ctx.characterIndex, ctx.chatIndex]) : '';
-  async function refresh(force = false) {
-    const next = await readContext();
+  async function refresh(force = false, next) {
+    if (next === undefined) next = await readContext();
     const changed = signature(next) !== signature(context);
     context = next;
     if (changed) {
@@ -192,8 +192,8 @@
     const old = detailListeners; detailListeners = [];
     for (const [el,id] of old) { try { await el.removeEventListener('click',id); } catch (_) {} }
   }
-  async function clearSide() {
-    if (outsideLayer) {
+  async function clearSide(keepOutside = false) {
+    if (outsideLayer && !keepOutside) {
       await outsideLayer.removeEventListener('click', outsideListener);
       await outsideLayer.remove();
       outsideLayer = null; outsideListener = null;
@@ -210,11 +210,11 @@
   const monthNames = ['January','February','March','April','May','June','July','August','September','October','November','December'];
   // Each week has seven explicitly positioned cells. Range bars overlap those
   // same grid tracks and use separate lanes when their dates overlap.
-  function weekRanges(d, keys) {
+  function weekRanges(entriesByDate, keys) {
     const seen = new Map();
     keys.forEach((key, col) => {
       if (!key) return;
-      for (const e of entriesOn(d, key)) {
+      for (const e of entriesByDate.get(key) || []) {
         if (e.startDate === e.endDate) continue;
         const id = e.startDate + ':' + e.id;
         if (!seen.has(id)) seen.set(id, {...e, first:col, last:col});
@@ -242,9 +242,7 @@
         else { lastTapKey = dayKey; lastTapAt = now; }
         return work(async () => {
           if (panel !== root || modal) return;
-          const before = signature(context);
-          await refresh();
-          if (before === signature(context) && active() && panel === root) {
+          if (active() && panel === root) {
             if (doubleTap) await showDayMenu(dayKey);
             else await callback();
           }
@@ -319,23 +317,28 @@
   }
   async function renderSide() {
     if (modal) return; // Saving settings must not discard the current form.
-    await clearSide();
-    if (!expanded || !active()) await api.hideContainer();
+    await clearSide(expanded && active());
+    if ((!expanded || !active()) && panelVisible) {
+      await api.hideContainer();
+      panelVisible = false;
+    }
     if (!active()) { panelMain?.replaceChildren(); return; }
     let body;
     if (expanded) {
       const main = await ensurePanel();
       main.replaceChildren();
       main.scrollTop = 0;
-      const hostBody = await rootDoc.querySelector('body');
-      outsideLayer = await rootDoc.createElement('div');
-      await outsideLayer.setStyleAttribute('position:fixed;inset:0;z-index:999;background:transparent;');
-      const layer = outsideLayer;
-      outsideListener = await layer.addEventListener('click', () => work(async () => {
-        if (outsideLayer !== layer || modal) return;
-        expanded = false; await renderSide();
-      }));
-      await hostBody.appendChild(layer);
+      if (!outsideLayer) {
+        const hostBody = await rootDoc.querySelector('body');
+        outsideLayer = await rootDoc.createElement('div');
+        await outsideLayer.setStyleAttribute('position:fixed;inset:0;z-index:999;background:transparent;');
+        const layer = outsideLayer;
+        outsideListener = await layer.addEventListener('click', () => work(async () => {
+          if (outsideLayer !== layer || modal) return;
+          expanded = false; await renderSide();
+        }));
+        await hostBody.appendChild(layer);
+      }
       const view = el('div', '', main); view.setAttribute('x-diary', ROOT);
       root = new PanelElement(view);
     } else {
@@ -366,15 +369,16 @@
         '<span style="font-size:18px;font-weight:700">' + monthNames[p.m-1] + '</span><span style="font-size:14px">' + p.y + '</span>' +
         b('›', async () => {month = shift(month, 1, 'month'); await renderSide();}, '', '다음 달');
       const keys = monthCells(month);
+      const entriesByDate = new Map(keys.filter(Boolean).map(key => [key, entriesOn(d, key)]));
       const weeks = [];
       for (let i = 0; i < keys.length; i += 7) {
         const wk = keys.slice(i,i+7);
-        const ranges = weekRanges(d, wk);
+        const ranges = weekRanges(entriesByDate, wk);
         const eventTop = Math.max(32, 19 + ranges.count * 15);
         const cells = wk.map((key,col) => {
           const base = 'grid-row:1;grid-column:' + (col+1) + ';position:relative;min-width:0;box-sizing:border-box;border:.5px solid #ddd;';
           if (!key) return '<div style="' + base + 'background:#fafafa"></div>';
-          const single = entriesOn(d,key).filter(e => e.startDate === e.endDate);
+          const single = entriesByDate.get(key).filter(e => e.startDate === e.endDate);
           const labels = single.map(e => '<div style="font-size:11px;line-height:1.25;overflow-wrap:anywhere;letter-spacing:-.03em;' + (e.done ? 'text-decoration:line-through;opacity:.65;' : '') + '">' + esc(entryTitle(e,today)) + '</div>').join('');
           const note = d?.days?.[key]?.note;
           const cellStyle = buttonStyle + base + 'user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;touch-action:manipulation;text-align:left;align-self:stretch;width:100%;padding:' + eventTop + 'px 3px 4px;';
@@ -420,6 +424,7 @@
     n.addEventListener('click', () => {n.disabled = true; work(callback).finally(() => {n.disabled = false;});}); return n;
   }
   async function ensurePanel() {
+    if (panelVisible && panelMain?.isConnected) return panelMain;
     let style = document.getElementById('calendar-diary-style');
     if (!style) {style = el('style', '', document.head); style.id = 'calendar-diary-style'; style.textContent = css;}
     if (!panelMain?.isConnected) {
@@ -451,16 +456,17 @@
     }
     // Switching views never calls showContainer or creates another layout.
     await panelFrame.setStyleAttribute('display:block;position:fixed;right:0;left:auto;top:14%;width:' + panelWidth + ';height:60vh;height:' + panelHeight + ';border:0;background:transparent;z-index:1000;');
+    panelVisible = true;
     return panelMain;
   }
   async function returnToCalendar() {
     modal = false;
     expanded = active();
-    await refresh(true);
+    await renderSide();
   }
   async function shell(title) {
     const main = await ensurePanel();
-    await clearSide();
+    await clearSide(true);
     main.replaceChildren();
     const view = el('div', '', main), header = el('header', '', view);
     el('h1', title, header);
@@ -472,11 +478,10 @@
     return view;
   }
   async function assertCurrent(captured) {
-    const latest = await readContext();
-    if (signature(latest) !== signature(captured)) throw new Error('열어 둔 캐릭터 또는 채팅이 바뀌었어요. 닫은 뒤 다시 열어 주세요.');
+    if (signature(context) !== signature(captured)) throw new Error('열어 둔 캐릭터 또는 채팅이 바뀌었어요. 닫은 뒤 다시 열어 주세요.');
   }
-  async function openSettings() {
-    await refresh();
+  async function openSettings(checkContext = false) {
+    if (checkContext) await refresh();
     const main = await shell('달력');
     if (!context) {el('p', '사용할 캐릭터의 채팅을 연 뒤 다시 실행해 주세요.', main); return;}
     const ctx = clone(context);
@@ -628,11 +633,22 @@
     action(main,'저장',async()=>{await assertCurrent(ctx);if(note.value.length>50000)throw new Error('메모는 50,000자까지 저장할 수 있어요.');await update(next=>{const day=ensureDiary(next,ctx).days[date] ||= {entries:[],note:''};day.note=note.value;});modal=false;await renderSide();});
   }
   async function probe() {
-    if(stopped) return;
-    const ci=await api.getCurrentCharacterIndex();
-    if(!context || ci!==context.characterIndex) {lastProbe=Date.now();await refresh();return;}
-    const ti=await api.getCurrentChatIndex();
-    if(!context || ci!==context.characterIndex || ti!==context.chatIndex || Date.now()-lastProbe>6000) {lastProbe=Date.now();await refresh();}
+    if (stopped) return;
+    const observed = signature(context);
+    const [ci, ti] = await Promise.all([
+      api.getCurrentCharacterIndex(), api.getCurrentChatIndex()
+    ]);
+    const changed = !context || ci !== context.characterIndex || ti !== context.chatIndex;
+    if (!changed && Date.now() - lastProbe <= 6000) return;
+    // Host reads run outside the UI queue. Only applying a result is serialized.
+    // Periodic identity checks also catch a replaced chat at the same index.
+    const next = await readContext();
+    if (stopped) return;
+    lastProbe = Date.now();
+    await work(async () => {
+      if (signature(context) !== observed) return;
+      await refresh(false, next);
+    });
   }
   try {
     const saved=await api.pluginStorage.getItem(KEY);
@@ -640,11 +656,11 @@
       if(saved.version!==1 || !saved.bots || typeof saved.bots!=='object') throw new Error('저장 데이터 형식을 확인할 수 없어 초기화를 중단했어요.');
       state=saved;
     }
-    const registration=await api.registerSetting('달력',()=>work(openSettings),'📓','html','calendar-diary-settings');
+    const registration=await api.registerSetting('달력',()=>work(()=>openSettings(true)),'📓','html','calendar-diary-settings');
     settingsId=registration?.id;
     try { await refresh(true); } catch (error) { console.error('[Calendar Diary] Initial panel render',error); }
     let polling=false;
-    timer=setInterval(()=>{if(polling||stopped)return;polling=true;work(probe).finally(()=>{polling=false;});},1500);
+    timer=setInterval(()=>{if(polling||stopped)return;polling=true;probe().catch(error=>console.error('[Calendar Diary] Context probe',error)).finally(()=>{polling=false;});},1500);
     await api.onUnload(async()=>{stopped=true;clearInterval(timer);await queue;await clearSide();await api.hideContainer();panelMain?.remove();if(settingsId)await api.unregisterUIPart(settingsId);});
   } catch(error) {
     console.error('[Calendar Diary]',error);
