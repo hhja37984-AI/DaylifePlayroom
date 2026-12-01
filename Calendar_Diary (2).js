@@ -1,7 +1,7 @@
 //@name calendar_diary
 //@display-name 달력
 //@api 3.0
-//@version 0.2.4
+//@version 0.2.5
 //@update-url https://raw.githubusercontent.com/hhja37984-AI/DaylifePlayroom/refs/heads/main/Calendar_Diary%20(2).js
 
 /* Manual, chat-scoped diary. No prompt insertion or model requests.
@@ -179,9 +179,8 @@
     const saved = await api.getChatFromIndex(ctx.characterIndex, ctx.chatIndex);
     return {...ctx, chatId: saved.id};
   }
-  let detailListeners = [], menuListeners = [], lastTapKey = '', lastTapAt = 0;
+  let detailListeners = [], menuListeners = [], dateGestures = [];
   const stickers = ['🌙','☀️','⭐','🎂','⚓','✉️','❤️','🌹','🍷','🎁','⚔️','🏛️'];
-  function resetTap() { lastTapKey = ''; lastTapAt = 0; }
   async function clearMenu() {
     const old = menuListeners; menuListeners = [];
     for (const [el,id] of old) { try { await el.removeEventListener('click',id); } catch (_) {} }
@@ -199,7 +198,8 @@
       outsideLayer = null; outsideListener = null;
     }
     await clearDetails();
-    resetTap();
+    for (const dispose of dateGestures) dispose();
+    dateGestures = [];
     await clearMenu();
     const old = listeners; listeners = [];
     for (const [el,id,type] of old) { try { await el.removeEventListener(type || 'click',id); } catch (_) {} }
@@ -231,24 +231,73 @@
     }
     return {bars, count:lanes.length};
   }
+  function bindDateGesture(element, dayKey, callback) {
+    const panel = root;
+    let timer = null, origin = null, held = false;
+    const cancel = () => { clearTimeout(timer); timer = null; origin = null; };
+    const run = action => work(async () => {
+      if (panel === root && !modal && active()) await action();
+    });
+    const down = event => {
+      cancel();
+      held = false;
+      if (!event.isPrimary || event.button !== 0) return;
+      origin = {x:event.clientX, y:event.clientY};
+      timer = setTimeout(() => {
+        timer = null;
+        held = true;
+        run(() => showDayMenu(dayKey));
+      }, 550);
+    };
+    const move = event => {
+      if (origin && Math.hypot(event.clientX-origin.x, event.clientY-origin.y) > 10) cancel();
+    };
+    const click = event => {
+      if (held) { event.preventDefault(); held = false; return; }
+      run(() => selected === dayKey ? openDayManager(dayKey) : callback());
+    };
+    const contextMenu = event => event.preventDefault();
+    const events = [['pointerdown',down],['pointermove',move],['pointerup',cancel],
+      ['pointercancel',cancel],['pointerleave',cancel],['click',click],['contextmenu',contextMenu]];
+    for (const [type, listener] of events) element.addEventListener(type, listener);
+    panelMain.addEventListener('scroll', cancel, {passive:true});
+    dateGestures.push(() => {
+      cancel();
+      for (const [type, listener] of events) element.removeEventListener(type, listener);
+      panelMain.removeEventListener('scroll', cancel);
+    });
+  }
   async function attachSideBindings(scope, bindings, target) {
     await Promise.all(bindings.map(async ([id, callback, dayKey]) => {
-      const el = await scope.querySelector('[data-diary-action="' + id + '"]');
-      if (el) target.push([el, await el.addEventListener('click', () => {
+      const element = await scope.querySelector('[data-diary-action="' + id + '"]');
+      if (!element) return;
+      if (dayKey && element.node) {
+        bindDateGesture(element.node, dayKey, callback);
+        return;
+      }
+      target.push([element, await element.addEventListener('click', () => {
         const panel = root;
-        const now = Date.now();
-        const doubleTap = !!dayKey && lastTapKey === dayKey && now-lastTapAt <= 450;
-        if (!dayKey || doubleTap) resetTap();
-        else { lastTapKey = dayKey; lastTapAt = now; }
         return work(async () => {
-          if (panel !== root || modal) return;
-          if (active() && panel === root) {
-            if (doubleTap) await showDayMenu(dayKey);
-            else await callback();
-          }
+          if (panel === root && !modal && active()) await callback();
         });
       })]);
     }));
+  }
+  function paintDateFocus(previous) {
+    if (!root?.node) return;
+    for (const key of [previous, selected]) {
+      const cell = root.node.querySelector('[data-diary-date="' + key + '"]');
+      if (!cell) continue;
+      const focused = key === selected;
+      cell.style.background = focused ? '#edf5ff' : '#fff';
+      const number = cell.querySelector('span');
+      number.style.fontWeight = focused ? '700' : '';
+      number.style.color = focused ? '#2769a8' : '';
+    }
+  }
+  async function openDayManager(key) {
+    const main = await shell('일정 관리');
+    el('p', key, main).className = 'hint';
   }
   async function renderSelectedDetails() {
     if (!root || !expanded) return;
@@ -271,13 +320,13 @@
   async function selectDate(key) {
     await clearMenu();
     if (key === selected) return;
+    const previous = selected;
     selected = key;
+    paintDateFocus(previous);
     await renderSelectedDetails();
   }
   async function showDayMenu(key) {
     if (!root || !expanded || modal) return;
-    selected = key;
-    await renderSelectedDetails();
     await clearMenu();
     const box = await root.querySelector('[data-diary-menu]');
     if (!box) return;
@@ -301,8 +350,8 @@
     await box.setInnerHTML('<div style="position:absolute;right:8px;left:8px;top:38px;z-index:5;background:#fff;border:1px solid #ddd;border-radius:6px;padding:10px;box-shadow:0 3px 12px #0002;box-sizing:border-box;">'+
       '<div style="display:flex;align-items:center;justify-content:space-between;font-size:12px;margin-bottom:8px"><strong>'+esc(key)+'</strong>'+item('×',clearMenu)+'</div>'+
       '<div style="display:flex;gap:4px;flex-wrap:wrap;margin-bottom:8px">'+icons+item('−',()=>saveSticker(''),'border:1px solid #ddd;border-radius:4px;')+'</div>'+
-      item('+ 일정',async()=>{await clearMenu();await openEditor();},'display:block;text-align:left;width:100%;padding:8px 0;')+
-      item('메모',async()=>{await clearMenu();await openNote();},'display:block;text-align:left;width:100%;padding:8px 0;')+
+      item('+ 일정',async()=>{await clearMenu();await openEditor(undefined, key);},'display:block;text-align:left;width:100%;padding:8px 0;')+
+      item('메모',async()=>{await clearMenu();await openNote(key);},'display:block;text-align:left;width:100%;padding:8px 0;')+
       '</div>');
     await attachSideBindings(box,bindings,menuListeners);
   }
@@ -382,8 +431,8 @@
           const labels = single.map(e => '<div style="font-size:11px;line-height:1.25;overflow-wrap:anywhere;letter-spacing:-.03em;' + (e.done ? 'text-decoration:line-through;opacity:.65;' : '') + '">' + esc(entryTitle(e,today)) + '</div>').join('');
           const note = d?.days?.[key]?.note;
           const cellStyle = buttonStyle + base + 'user-select:none;-webkit-user-select:none;-webkit-touch-callout:none;touch-action:manipulation;text-align:left;align-self:stretch;width:100%;padding:' + eventTop + 'px 3px 4px;';
-          const background = key === today ? 'background:#edf5ff;' : 'background:#fff;';
-          const dateStyle = key === today ? 'font-weight:700;color:#2769a8;' : '';
+          const background = key === selected ? 'background:#edf5ff;' : 'background:#fff;';
+          const dateStyle = key === selected ? 'font-weight:700;color:#2769a8;' : '';
           return '<button type="button" data-diary-date="' + esc(key) + '" aria-label="' + esc(key) + '" data-diary-action="' + bind(() => selectDate(key),key) + '" style="' + cellStyle + background + '">' +
             '<span style="position:absolute;top:2px;left:4px;font-size:12px;' + dateStyle + '">' + Number(key.slice(-2)) + '</span>' +
             (d?.days?.[key]?.sticker ? '<span style="position:absolute;top:2px;right:3px;font-size:14px;pointer-events:none;">'+esc(d.days[key].sticker)+'</span>' : note ? '<span title="메모" style="position:absolute;top:2px;right:3px;font-size:11px;color:#999">·</span>' : '') + labels + '</button>';
@@ -574,13 +623,13 @@
     clear.addEventListener('click',()=>{anchor= null;value.start=value.end=value.start;paint();});
     paint(); return value;
   }
-  async function openEditor(id) {
+  async function openEditor(id, key = selected) {
     if(!active()) return;
     const ctx=clone(context);
-    const old=id ? entriesOn(diary(),selected).find(e=>e.id===id) : null;
-    const origin=old?.origin || selected;
+    const old=id ? entriesOn(diary(),key).find(e=>e.id===id) : null;
+    const origin=old?.origin || key;
     const template=old && diary()?.days?.[origin]?.entries?.find(e=>e.id===id);
-    const viewDate=selected;
+    const viewDate=key;
     if(id && !old) throw new Error('약속을 찾지 못했어요.');
     const entry=old ? clone(template || old) : {id:uid(),title:'',time:'',body:'',done:false};
     const main=await shell(old ? '약속 편집' : '새 약속');
@@ -625,9 +674,9 @@
       },'danger');
     }
   }
-  async function openNote() {
+  async function openNote(date = selected) {
     if(!active()) return;
-    const ctx=clone(context), date=selected;
+    const ctx=clone(context);
     const main=await shell('하루 메모'); el('p',`${ctx.name} · ${date}`,main).className='hint';
     const note=field(main,'메모','textarea',diary()?.days?.[date]?.note||''); note.maxLength=50000;
     action(main,'저장',async()=>{await assertCurrent(ctx);if(note.value.length>50000)throw new Error('메모는 50,000자까지 저장할 수 있어요.');await update(next=>{const day=ensureDiary(next,ctx).days[date] ||= {entries:[],note:''};day.note=note.value;});modal=false;await renderSide();});
